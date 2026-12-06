@@ -757,6 +757,32 @@ class Database:
             await cursor.close()
         return updated > 0
 
+    async def reject_pending_application(self, application_id: int, now: int) -> bool:
+        """Reject an application only while it is still pending.
+
+        Returns True only for the call that changed the status, so an accepted
+        application can never be overwritten by a late reject click.
+        """
+        async with self._transaction() as conn:
+            cursor = await conn.execute(
+                """
+                UPDATE applications SET status = 'rejected', decided_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (now, application_id),
+            )
+            updated = cursor.rowcount
+            await cursor.close()
+        return updated > 0
+
+    async def get_member_for_user(self, project_id: int, user_id: int) -> Member | None:
+        """Return the accepted membership of a user in a project, or None."""
+        row = await self._read_one(
+            "SELECT * FROM members WHERE project_id = ? AND user_id = ?",
+            (project_id, user_id),
+        )
+        return _to_member(row) if row else None
+
     async def set_application_status(
         self, application_id: int, status: ApplicationStatus, now: int
     ) -> bool:

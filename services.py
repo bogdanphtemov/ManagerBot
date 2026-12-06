@@ -12,16 +12,61 @@ import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, Protocol
 
 import discord
 
 from config import Settings
-from database import CloseReason, Database, Member, Project, ReopenOutcome, Role, RoleInput
+from database import (
+    Application,
+    ApplicationStatus,
+    CloseReason,
+    Database,
+    Member,
+    Project,
+    ReopenOutcome,
+    Role,
+    RoleInput,
+)
 
 logger = logging.getLogger(__name__)
 
 ViewFactory = Callable[[Project], discord.ui.View]
+SECONDS_PER_DAY: Final[int] = 86_400
+APPLICATION_COLORS: Final[dict[ApplicationStatus, discord.Colour]] = {
+    "pending": discord.Colour.gold(),
+    "accepted": discord.Colour.green(),
+    "rejected": discord.Colour.red(),
+    "removed": discord.Colour.greyple(),
+}
+APPLICATION_LABELS: Final[dict[ApplicationStatus, str]] = {
+    "pending": "Pending review",
+    "accepted": "Accepted",
+    "rejected": "Rejected",
+    "removed": "Removed from the team",
+}
+
+
+AnyChannel = discord.abc.GuildChannel | discord.Thread | discord.abc.PrivateChannel
+
+
+class BotContext(Protocol):
+    """Minimal bot surface needed by services and views.
+
+    `ManagerBot` satisfies this protocol structurally, so neither `services.py`
+    nor `views.py` has to import `bot.py` (which would create a circular import).
+    """
+
+    db: Database
+    settings: Settings
+
+    def get_channel(self, channel_id: int, /) -> AnyChannel | None:
+        """Return a cached channel or thread by id, or None."""
+        ...
+
+    async def fetch_channel(self, channel_id: int, /) -> AnyChannel:
+        """Fetch a channel or thread by id from the Discord API."""
+        ...
 
 MAX_ROLES: Final[int] = 10
 MAX_ROLE_NAME_LENGTH: Final[int] = 50
@@ -329,6 +374,11 @@ async def set_thread_tag(
     return False
 
 
+def compute_expiry(days: int, now: int) -> int:
+    """Return the UTC unix timestamp that lies `days` days after `now`."""
+    return now + days * SECONDS_PER_DAY
+
+
 def check_can_apply(
     project: Project,
     roles: Sequence[Role],
@@ -389,7 +439,113 @@ async def refresh_main_message(
     return False
 
 
-async def _announce_in_thread(thread: discord.Thread, text: str) -> None:
+def build_application_embed(
+    application: Application,
+    role: Role,
+    user: discord.abc.User | discord.Member | None,
+    user_id: int,
+    *,
+    status: ApplicationStatus | None = None,
+) -> discord.Embed:
+    """Build the candidate card posted in the project thread.
+
+    The card shows the mention, avatar (when known), role and resume. Colour and
+    status line follow the application status, which defaults to the stored one.
+    """
+    current = status or application.status
+    embed = discord.Embed(
+        title=_truncate(f"Application for {role.name}", EMBED_TITLE_LIMIT),
+        description=_truncate(application.resume, EMBED_DESCRIPTION_LIMIT),
+        color=APPLICATION_COLORS[current],
+    )
+    embed.add_field(name="Candidate", value=f"<@{user_id}>", inline=True)
+    embed.add_field(name="Role", value=_truncate(role.name, EMBED_FIELD_VALUE_LIMIT), inline=True)
+    embed.add_field(name="Status", value=APPLICATION_LABELS[current], inline=True)
+    embed.add_field(
+        name="Submitted",
+        value=_format_timestamp(application.created_at, "F"),
+        inline=False,
+    )
+    if user is not None:
+        embed.set_thumbnail(url=user.display_avatar.url)
+    return _enforce_total_limit(embed)
+
+
+async def resolve_forum(bot: BotContext) -> discord.ForumChannel | None:
+    """Return the configured forum channel, or None if it is missing or not a forum.
+
+    Tries the cache first and falls back to the API. Errors are logged, not raised.
+    """
+    channel_id = bot.settings.forum_channel_id
+    try:
+        channel = bot.get_channel(channel_id) or await bot.fetch_channel(channel_id)
+    except discord.NotFound:
+        logger.error("Forum channel %s not found", channel_id)
+        return None
+    except discord.Forbidden:
+        logger.error("Missing permission to access forum channel %s", channel_id)
+        return None
+    except discord.HTTPException:
+        logger.exception("Failed to fetch forum channel %s", channel_id)
+        return None
+
+    if not isinstance(channel, discord.ForumChannel):
+        logger.error("Channel %s is not a forum channel", channel_id)
+        return None
+    return channel
+
+
+async def resolve_thread(bot: BotContext, project: Project) -> discord.Thread | None:
+    """Return the project thread, or None if it was deleted or cannot be reached.
+
+    A deleted thread is logged as a warning; callers decide how to mark the project.
+    """
+    if project.thread_id is None:
+        return None
+    try:
+        channel = bot.get_channel(project.thread_id) or await bot.fetch_channel(project.thread_id)
+    except discord.NotFound:
+        logger.warning("Thread %s of project %s no longer exists", project.thread_id, project.id)
+        return None
+    except discord.Forbidden:
+        logger.error("Missing permission to access thread %s", project.thread_id)
+        return None
+    except discord.HTTPException:
+        logger.exception("Failed to fetch thread %s", project.thread_id)
+        return None
+
+    if not isinstance(channel, discord.Thread):
+        logger.error("Channel %s of project %s is not a thread", project.thread_id, project.id)
+        return None
+    return channel
+
+
+async def sync_project_state(
+    *,
+    bot: BotContext,
+    project_id: int,
+    thread: discord.Thread,
+    forum: discord.ForumChannel,
+    view_factory: ViewFactory,
+) -> None:
+    """Make Discord match the database state of a project.
+
+    Used after changes the database has already made on its own (for example a
+    seat filling up, or a removal that reopens a full project). The tag follows
+    the stored status, and the starter message is re-rendered.
+    """
+    project = await bot.db.get_project(project_id)
+    if project is None:
+        logger.warning("sync_project_state: project %s not found", project_id)
+        return
+
+    is_open = project.status == "open"
+    open_tag, closed_tag = resolve_forum_tags(forum, bot.settings)
+    await set_thread_tag(thread, is_open=is_open, open_tag=open_tag, closed_tag=closed_tag)
+    await refresh_main_message(thread, project, bot.db, view_factory)
+
+
+async def announce_in_thread(thread: discord.Thread, text: str) -> None:
     """Post a plain notice in the thread, logging instead of raising on failure."""
     try:
         await thread.send(text)
@@ -428,7 +584,7 @@ async def close_project(
     project = await db.get_project(project_id)
     if project is not None:
         await refresh_main_message(thread, project, db, view_factory)
-    await _announce_in_thread(thread, CLOSE_NOTICES[reason])
+    await announce_in_thread(thread, CLOSE_NOTICES[reason])
     return True
 
 
@@ -457,6 +613,6 @@ async def reopen_project(
     project = await db.get_project(project_id)
     if project is not None:
         await refresh_main_message(thread, project, db, view_factory)
-    await _announce_in_thread(thread, "This announcement is open again.")
+    await announce_in_thread(thread, "This announcement is open again.")
     return outcome
 

@@ -11,11 +11,15 @@ from pathlib import Path
 import discord
 
 from config import Settings
-from database import Member, Project, Role, RoleInput
+import discord
+
+from database import Application, Member, Project, Role, RoleInput
 from services import (
     ValidationError,
+    build_application_embed,
     build_project_embed,
     check_can_apply,
+    compute_expiry,
     parse_ttl,
     parse_vacancies,
 )
@@ -202,6 +206,65 @@ class EmbedTests(unittest.TestCase):
         total = len(embed.title or "") + len(embed.description or "")
         total += sum(len(f.name) + len(f.value) for f in embed.fields)
         self.assertLessEqual(total, 6000)
+
+
+def make_application(resume: str = "Resume text", status: str = "pending") -> Application:
+    return Application(
+        id=5,
+        project_id=1,
+        role_id=1,
+        user_id=555,
+        resume=resume,
+        status=status,  # type: ignore[arg-type]
+        message_id=None,
+        created_at=NOW,
+        decided_at=None,
+    )
+
+
+class ApplicationEmbedTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.role = Role(id=1, project_id=1, name="Python Dev", slots=2, filled=0)
+
+    def test_colour_follows_status(self) -> None:
+        expected = {
+            "pending": discord.Colour.gold(),
+            "accepted": discord.Colour.green(),
+            "rejected": discord.Colour.red(),
+            "removed": discord.Colour.greyple(),
+        }
+        for status, colour in expected.items():
+            with self.subTest(status=status):
+                embed = build_application_embed(
+                    make_application(status=status), self.role, None, 555
+                )
+                self.assertEqual(embed.color, colour)
+
+    def test_status_override_changes_colour_and_label(self) -> None:
+        embed = build_application_embed(
+            make_application(), self.role, None, 555, status="rejected"
+        )
+        self.assertEqual(embed.color, discord.Colour.red())
+        status_field = next(f for f in embed.fields if f.name == "Status")
+        self.assertEqual(status_field.value, "Rejected")
+
+    def test_card_contains_mention_role_and_resume(self) -> None:
+        embed = build_application_embed(make_application("Five years of Python"), self.role, None, 555)
+        self.assertEqual(embed.title, "Application for Python Dev")
+        self.assertEqual(embed.description, "Five years of Python")
+        candidate = next(f for f in embed.fields if f.name == "Candidate")
+        self.assertEqual(candidate.value, "<@555>")
+
+    def test_long_resume_is_truncated_to_description_limit(self) -> None:
+        embed = build_application_embed(make_application("R" * 5000), self.role, None, 555)
+        self.assertLessEqual(len(embed.description or ""), 4096)
+        self.assertTrue((embed.description or "").endswith("..."))
+
+
+class ComputeExpiryTests(unittest.TestCase):
+    def test_adds_whole_days_in_seconds(self) -> None:
+        self.assertEqual(compute_expiry(7, NOW), NOW + 7 * DAY)
+        self.assertEqual(compute_expiry(30, NOW), NOW + 30 * DAY)
 
 
 if __name__ == "__main__":

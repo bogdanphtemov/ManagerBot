@@ -231,6 +231,43 @@ class DatabaseTestCase(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual([p.id for p in expired], [expired_id])
 
+    async def test_reject_only_changes_pending_applications(self) -> None:
+        project_id = await self._create_project()
+        roles = await self.db.get_roles_with_counts(project_id)
+        app_id = await self._apply(project_id, roles[0].id, user_id=1)
+        self.assertTrue(await self.db.reject_pending_application(app_id, NOW + 1))
+
+        # A second reject must report no change and keep the status as is.
+        self.assertFalse(await self.db.reject_pending_application(app_id, NOW + 2))
+        app = await self.db.get_application(app_id)
+        assert app is not None
+        self.assertEqual(app.status, "rejected")
+        self.assertEqual(app.decided_at, NOW + 1)
+
+    async def test_reject_does_not_overwrite_accepted_application(self) -> None:
+        project_id = await self._create_project()
+        roles = await self.db.get_roles_with_counts(project_id)
+        app_id = await self._apply(project_id, roles[0].id, user_id=1)
+        await self.db.accept_application(app_id, NOW + 1)
+
+        self.assertFalse(await self.db.reject_pending_application(app_id, NOW + 2))
+        app = await self.db.get_application(app_id)
+        assert app is not None
+        self.assertEqual(app.status, "accepted")
+        self.assertEqual(len(await self.db.list_members(project_id)), 1)
+
+    async def test_get_member_for_user_returns_membership_or_none(self) -> None:
+        project_id = await self._create_project()
+        roles = await self.db.get_roles_with_counts(project_id)
+        app_id = await self._apply(project_id, roles[0].id, user_id=1)
+        self.assertIsNone(await self.db.get_member_for_user(project_id, 1))
+
+        await self.db.accept_application(app_id, NOW + 1)
+        member = await self.db.get_member_for_user(project_id, 1)
+        assert member is not None
+        self.assertEqual(member.role_id, roles[0].id)
+        self.assertIsNone(await self.db.get_member_for_user(project_id, 999))
+
     async def test_connect_enables_foreign_keys_and_wal(self) -> None:
         conn = self.db._require_conn()
         async with conn.execute("PRAGMA foreign_keys") as cur:
