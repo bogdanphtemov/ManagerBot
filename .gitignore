@@ -1,0 +1,26 @@
+# Virtual environment
+.venv/
+venv/
+
+# Secrets and local settings
+.env
+
+# Database and data files
+*.db
+*.db-wal
+*.db-shm
+data/*
+!data/.gitkeep
+
+# Logs
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+
+# IDE
+.vscode/
+.idea/
